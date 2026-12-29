@@ -28,6 +28,25 @@ use size_format::SizeFormatterBinary as SF;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, debug_span, error, info, trace_span, warn};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncryptionArg {
+    Disabled,
+    Allowed,
+    Preferred,
+    Required,
+}
+
+impl From<EncryptionArg> for librqbit::EncryptionPolicy {
+    fn from(e: EncryptionArg) -> Self {
+        match e {
+            EncryptionArg::Disabled => Self::Disabled,
+            EncryptionArg::Allowed => Self::Allowed,
+            EncryptionArg::Preferred => Self::Preferred,
+            EncryptionArg::Required => Self::Required,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum LogLevel {
     Trace,
@@ -219,6 +238,11 @@ struct Opts {
     /// Force IPv4 only.
     #[arg(long = "ipv4-only", env = "RQBIT_IPV4_ONLY")]
     ipv4_only: bool,
+
+    /// Protocol encryption (MSE/PE): "allowed" accepts encrypted incoming connections and connects
+    /// in plaintext, "preferred" connects encrypted and falls back, "required" is encrypted only.
+    #[arg(value_enum, long = "encryption", default_value_t = EncryptionArg::Allowed, env = "RQBIT_ENCRYPTION")]
+    encryption: EncryptionArg,
 
     #[command(subcommand)]
     subcommand: SubCommand,
@@ -691,6 +715,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         runtime_worker_threads: Some(opts.max_blocking_threads as usize),
         ipv4_only: opts.ipv4_only,
         client_name_and_version: None,
+        encryption: opts.encryption.into(),
     };
 
     #[allow(clippy::needless_update)]

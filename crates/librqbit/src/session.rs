@@ -486,6 +486,10 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Protocol encryption (MSE/PE). The default, `Allowed`, accepts encrypted incoming
+    /// connections and connects in plaintext.
+    pub encryption: crate::EncryptionPolicy,
 }
 
 impl Default for SessionOptions {
@@ -514,6 +518,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            encryption: Default::default(),
         }
     }
 }
@@ -738,6 +743,7 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
+                    encryption: opts.encryption,
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -913,7 +919,7 @@ impl Session {
         addr: SocketAddr,
         kind: ConnectionKind,
         mut reader: BoxAsyncReadVectored,
-        writer: BoxAsyncWrite,
+        mut writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
             .peer_opts
@@ -936,12 +942,52 @@ impl Session {
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
 
+        // A plaintext connection is read exactly as without encryption support; anything else is
+        // answered as MSE, starting from the bytes already read.
+        let policy = self.connector.encryption();
         let mut read_buf = ReadBuf::new();
-        let h = read_buf
-            .read_handshake(&mut reader, rwtimeout)
+        let plaintext = read_buf
+            .read_plaintext_handshake(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
-        trace!("received handshake from {addr}: {:?}", h);
+        let (h, encrypted) = match plaintext {
+            Some(h) => {
+                if !policy.accepts_plaintext() {
+                    bail!(crate::MseError::PlaintextRefused);
+                }
+                (h, false)
+            }
+            None => {
+                let accepted = crate::mse::respond(
+                    read_buf.take_unparsed(),
+                    reader,
+                    writer,
+                    policy,
+                    |obfuscated| {
+                        self.db
+                            .read()
+                            .torrents
+                            .values()
+                            .map(|t| t.info_hash())
+                            .find(|ih| crate::mse::req2_hash(ih) == *obfuscated)
+                    },
+                    rwtimeout,
+                )
+                .await
+                .context("protocol encryption")?;
+                (reader, writer) = (accepted.read, accepted.write);
+                let h = read_buf
+                    .read_handshake_after(&accepted.already_read, &mut reader, rwtimeout)
+                    .await
+                    .context("error reading handshake")?;
+                // The peer named its torrent in the MSE handshake already; the two must agree.
+                if accepted.info_hash.is_some_and(|ih| ih != h.info_hash) {
+                    bail!("the peer's handshake names another torrent than its encrypted one did");
+                }
+                (h, accepted.encrypted)
+            }
+        };
+        trace!(encrypted, "received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id {
             bail!("seems like we are connecting to ourselves, ignoring");

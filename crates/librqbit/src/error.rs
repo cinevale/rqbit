@@ -28,6 +28,8 @@ pub enum Error {
 
     #[error("wrong info hash")]
     WrongInfoHash,
+    #[error("protocol encryption: {0}")]
+    Encryption(#[source] crate::mse::MseError),
     #[error("connecting to ourselves")]
     ConnectingToOurselves,
 

@@ -224,12 +224,33 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
+        let (mut ckind, mut read, mut write) = with_timeout(
             "connecting",
             connect_timeout,
             self.connector.connect(self.addr),
         )
         .await?;
+
+        let encryption = self.connector.encryption();
+        let mut already_read = Vec::new();
+        if encryption.connects_encrypted() {
+            match crate::mse::initiate(read, write, &self.info_hash, rwtimeout).await {
+                Ok(e) => (read, write, already_read) = (e.read, e.write, e.already_read),
+                Err(e) if encryption == crate::EncryptionPolicy::Required => {
+                    return Err(Error::Encryption(e));
+                }
+                Err(e) => {
+                    // The connection is spent once MSE bytes went out: plaintext needs a new one.
+                    debug!(addr = ?self.addr, "encrypted connection failed ({e}), reconnecting in plaintext");
+                    (ckind, read, write) = with_timeout(
+                        "connecting",
+                        connect_timeout,
+                        self.connector.connect(self.addr),
+                    )
+                    .await?;
+                }
+            }
+        }
 
         async move {
             self.handler.on_connected(now.elapsed());
@@ -247,7 +268,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .await?;
 
             let mut read_buf = ReadBuf::new();
-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
+            let h = read_buf
+                .read_handshake_after(&already_read, &mut read, rwtimeout)
+                .await?;
             let handshake_supports_extended = h.supports_extended();
             trace!(
                 peer_id=?h.peer_id,

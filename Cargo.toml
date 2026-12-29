@@ -126,6 +126,7 @@ parse_duration = "2"
 pollster = "1"
 quick-xml = "0.41"
 rand = "0.10"
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rlimit = "0.11"

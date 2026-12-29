@@ -12,6 +12,9 @@ use tokio::io::AsyncReadExt;
 // This should be greater than MAX_MSG_LEN
 const BUFLEN: usize = 0x8000; // 32kb
 
+/// How every plaintext connection starts: pstrlen 19, then the protocol name.
+const PLAINTEXT_PREFIX: &[u8; 20] = b"\x13BitTorrent protocol";
+
 /// A ringbuffer for reading bittorrent messages from socket.
 /// Messages may thus span 2 slices (notably, Piece message and UtMetadata messages), which is reflected in their contents.
 pub struct ReadBuf {
@@ -47,17 +50,16 @@ impl ReadBuf {
         }
     }
 
-    // Read the BT handshake.
-    // This MUST be run as the first operation on the buffer.
-    //
-    // The 68-byte handshake may arrive split across several reads (e.g. when the
-    // peer, or a proxy in between, writes it in more than one chunk), so keep
-    // reading until it is complete. The timeout covers the whole handshake.
-    pub async fn read_handshake(
+    /// Read the BT handshake from a connection that may be plaintext or encrypted (MSE).
+    /// This MUST be run as the first operation on the buffer.
+    ///
+    /// Reads exactly as for a plaintext connection, but returns None as soon as the bytes can't
+    /// be a plaintext handshake; they stay in the buffer for `take_unparsed`.
+    pub async fn read_plaintext_handshake(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
-    ) -> Result<Handshake> {
+    ) -> Result<Option<Handshake>> {
         self.start = 0;
         self.len = 0;
         with_timeout("reading", timeout, async {
@@ -70,14 +72,74 @@ impl ReadBuf {
                     return Err(Error::PeerDisconnectedReadingHandshake);
                 }
                 self.len += n;
+                let k = self.len.min(PLAINTEXT_PREFIX.len());
+                if self.buf[..k] != PLAINTEXT_PREFIX[..k] {
+                    return Ok(None);
+                }
                 match Handshake::deserialize(&self.buf[..self.len]) {
                     Ok((h, size)) => {
                         self.advance(size);
-                        return Ok(h);
+                        return Ok(Some(h));
                     }
                     Err(MessageDeserializeError::NotEnoughData(..)) => continue,
                     Err(e) => return Err(Error::DeserializeHandshake(e)),
                 }
+            }
+        })
+        .await
+    }
+
+    /// The bytes `read_plaintext_handshake` left when it returned None.
+    pub fn take_unparsed(&mut self) -> Vec<u8> {
+        let bytes = self.buf[self.start..self.start + self.len].to_vec();
+        self.start = 0;
+        self.len = 0;
+        bytes
+    }
+
+    // Read the BT handshake.
+    // This MUST be run as the first operation on the buffer.
+    //
+    // The 68-byte handshake may arrive split across several reads (e.g. when the
+    // peer, or a proxy in between, writes it in more than one chunk), so keep
+    // reading until it is complete. The timeout covers the whole handshake.
+    //
+    // `already_read` are bytes already taken off `conn` (by the protocol encryption handshake,
+    // which has to look at a connection's first bytes); reading starts from them.
+    pub async fn read_handshake_after(
+        &mut self,
+        already_read: &[u8],
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+    ) -> Result<Handshake> {
+        if already_read.len() > BUFLEN {
+            return Err(Error::ReadBufFull {
+                need_additional_bytes: 0,
+            });
+        }
+        self.start = 0;
+        self.len = already_read.len();
+        self.buf[..self.len].copy_from_slice(already_read);
+        with_timeout("reading", timeout, async {
+            loop {
+                if self.len > 0 {
+                    match Handshake::deserialize(&self.buf[..self.len]) {
+                        Ok((h, size)) => {
+                            self.advance(size);
+                            return Ok(h);
+                        }
+                        Err(MessageDeserializeError::NotEnoughData(..)) => {}
+                        Err(e) => return Err(Error::DeserializeHandshake(e)),
+                    }
+                }
+                let n = conn
+                    .read(&mut self.buf[self.len..])
+                    .await
+                    .map_err(Error::ReadHandshake)?;
+                if n == 0 {
+                    return Err(Error::PeerDisconnectedReadingHandshake);
+                }
+                self.len += n;
             }
         })
         .await
@@ -383,10 +445,72 @@ mod tests {
             let reader = listener.accept().await.unwrap().0.into_split().0;
             let mut reader: BoxAsyncReadVectored = Box::new(reader);
             let mut rb = ReadBuf::new();
-            rb.read_handshake(&mut reader, Duration::from_secs(5)).await
+            rb.read_handshake_after(&[], &mut reader, Duration::from_secs(5))
+                .await
         };
         let (h, ()) = tokio::join!(reader, writer);
         h
+    }
+
+    async fn read_plaintext_written_as(chunks: Vec<Vec<u8>>) -> (Option<Handshake>, Vec<u8>) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = async move {
+            let mut w = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            w.set_nodelay(true).unwrap();
+            for c in chunks {
+                w.write_all(&c).await.unwrap();
+                w.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let reader = async {
+            let reader = listener.accept().await.unwrap().0.into_split().0;
+            let mut reader: BoxAsyncReadVectored = Box::new(reader);
+            let mut rb = ReadBuf::new();
+            let h = rb
+                .read_plaintext_handshake(&mut reader, Duration::from_secs(5))
+                .await
+                .unwrap();
+            (h, rb.take_unparsed())
+        };
+        let (r, ()) = tokio::join!(reader, writer);
+        r
+    }
+
+    #[tokio::test]
+    async fn plaintext_handshake_byte_by_byte_is_recognised() {
+        setup_test_logging();
+        let mut hs = test_handshake();
+        // The prefix arrives one byte at a time: each partial read must still count as plaintext.
+        let mut chunks: Vec<Vec<u8>> = hs[..21].iter().map(|b| vec![*b]).collect();
+        chunks.push(hs[21..].to_vec());
+        chunks.push(b"next".to_vec());
+        hs.extend_from_slice(b"next");
+        let (h, rest) = read_plaintext_written_as(chunks).await;
+        let h = h.expect("a plaintext handshake");
+        assert_eq!(h.info_hash.0, [0xaa; 20]);
+        assert!(
+            b"next".starts_with(&rest),
+            "only bytes after the handshake stay buffered"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_plaintext_bytes_are_handed_over_whole() {
+        setup_test_logging();
+        // An MSE public key: random bytes, which don't start like a plaintext handshake.
+        let key: Vec<u8> = (0..96u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(5))
+            .collect();
+        let (h, rest) = read_plaintext_written_as(vec![key.clone()]).await;
+        assert!(h.is_none());
+        assert!(!rest.is_empty() && key.starts_with(&rest), "{rest:?}");
     }
 
     #[tokio::test]
